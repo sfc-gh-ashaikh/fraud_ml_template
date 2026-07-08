@@ -1,0 +1,98 @@
+# =============================================================================
+# fraud_ml_template — Customer Configuration
+# =============================================================================
+# Edit this file before running any notebook or script.
+# All Snowflake object names, data sources, and field mappings are controlled
+# from here. Nothing else in the repo needs to be changed for a standard setup.
+# =============================================================================
+
+# ── Customer details ──────────────────────────────────────────────────────────
+customer:
+  name: "ZILCH"                          # short name used in comments/runbook only
+  snowflake_user: "YOUR_USERNAME"        # Snowflake username that will run notebooks
+
+# ── Snowflake object names ────────────────────────────────────────────────────
+# Change these if you want a different naming scheme.
+# All databases, schemas, warehouses, roles etc. are derived from these values.
+databases:
+  dev:     "FRAUD_DEMO_DEV"
+  staging: "FRAUD_DEMO_STAGING"
+  prod:    "FRAUD_DEMO_PROD"
+
+roles:
+  ds:    "FRAUD_DS_DEV"    # used in nb01 for data generation
+  mlops: "FRAUD_MLOPS"     # used in nb02-nb06 for feature store, training, serving
+
+warehouses:
+  load:  "FRAUD_OFS_LOAD_WH"   # LARGE, one-time bulk data load (nb01 only)
+  train: "FRAUD_OFS_TRAIN_WH"  # Snowpark-Optimized MEDIUM, ~5 min/month
+  score: "FRAUD_OFS_SCORE_WH"  # Standard XS, used by feature store + notebooks
+
+compute_pool: "FRAUD_OFS_CPU_POOL"   # CPU_X64_XS, min=1 max=2
+
+feature_store_name: "FEATURE_STORE"  # schema within databases.dev
+
+# ── Data source ───────────────────────────────────────────────────────────────
+# use_synthetic_data: true  → run nb01 to generate 12M synthetic transactions
+# use_synthetic_data: false → skip nb01, run nb00 to map your existing table
+data:
+  use_synthetic_data: false
+
+  # Only needed when use_synthetic_data: false
+  source_database: "YOUR_DATABASE"
+  source_schema:   "YOUR_SCHEMA"
+  source_table:    "YOUR_TRANSACTIONS_TABLE"
+
+  # Map your table's column names to the expected internal schema.
+  # Each value is the exact column name in your source_table.
+  # Required columns and their expected types:
+  #   transaction_id   → STRING (unique per transaction)
+  #   customer_id      → STRING (joins to customer velocity features)
+  #   merchant_id      → STRING (joins to merchant velocity features)
+  #   wallet_dpan      → STRING (joins to DPAN velocity features)
+  #   ip_address       → STRING (joins to IP velocity features)
+  #   purchase_amount  → FLOAT  (transaction amount in any currency)
+  #   merchant_country → STRING (ISO 3166 country code, e.g. 'GBR')
+  #   transaction_ts   → TIMESTAMP (when the transaction occurred)
+  #   is_fraud         → BOOLEAN or 0/1 (ground-truth label; can be chargeback signal)
+  column_mapping:
+    transaction_id:   "TRANSACTION_ID"
+    customer_id:      "CUSTOMER_ID"
+    merchant_id:      "MERCHANT_ID"
+    wallet_dpan:      "WALLET_DPAN"
+    ip_address:       "IP_ADDRESS"
+    purchase_amount:  "PURCHASE_AMOUNT"
+    merchant_country: "MERCHANT_COUNTRY"
+    transaction_ts:   "TRANSACTION_TS"
+    is_fraud:         "IS_FRAUD"
+
+# ── Scoring service payload field names ───────────────────────────────────────
+# These are the JSON field names your payment gateway sends to POST /score.
+# Defaults match the Thredd API shape (Zilch's EHI).
+# Change these if your gateway uses different field names — no code recompile needed.
+payload_mapping:
+  customer_id:      "Cust_Ref"
+  merchant_id:      "Merchant_Id"
+  wallet_dpan:      "Token_Ref"
+  ip_address:       "IP_Address"
+  amount_usd:       "Trans_Amount"
+  merchant_country: "Merch_Country"
+  event_ts:         "Trans_DateTime"
+
+# ── Model settings ────────────────────────────────────────────────────────────
+model:
+  name:    "FRAUD_DETECTION_MODEL"
+  version: "v1"
+  # XGBoost hyperparameters (scale_pos_weight is auto-computed from fraud rate)
+  n_estimators:     300
+  max_depth:        6
+  learning_rate:    0.1
+  subsample:        0.8
+  colsample_bytree: 0.8
+
+# ── Monitoring ────────────────────────────────────────────────────────────────
+monitoring:
+  # Minimum AUC-PR before the retraining task fires
+  auc_pr_threshold: 0.75
+  # How many hours to wait for chargeback labels before evaluating
+  label_delay_hours: 48

@@ -1,0 +1,33 @@
+# .gitignore for fraud_ml_template
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Secrets — never commit tokens or credentials
+.env
+*.pat
+*_token.txt
+*_credentials.json
+
+# Snowflake Notebook checkpoints
+.ipynb_checkpoints/
+**/.ipynb_checkpoints/
+
+# macOS
+.DS_Store
+**/.DS_Store
+
+# Docker build cache
+.dockerignore
+services/fraud_scorer/__pycache__/
+
+# Local config overrides (keep config.yaml in git, exclude local overrides)
+config.local.yaml
