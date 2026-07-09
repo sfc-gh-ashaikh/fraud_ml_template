@@ -28,6 +28,7 @@ import numpy as np
 import requests
 import xgboost as xgb
 from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from fastapi import FastAPI, HTTPException
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -58,7 +59,7 @@ F_TS      = os.environ.get("FIELD_TIMESTAMP",    "Trans_DateTime")
 MODEL_DIR             = os.environ.get("MODEL_DIR", "/mnt/model")
 FEATURE_GROUP_NAME    = "FRAUD_SCORING_FG"
 FEATURE_GROUP_VERSION = "V1"
-OFS_TIMEOUT           = 10.0
+OFS_TIMEOUT           = float(os.environ.get("OFS_TIMEOUT_S", "3.0"))
 
 FV_CONFIGS = [
     ("FRAUD_CUSTOMER_VELOCITY", "V1", "CUSTOMER_ID"),
@@ -78,7 +79,9 @@ ingest_queue: queue.Queue  = queue.Queue(maxsize=1000)
 # ── Connection pool ───────────────────────────────────────────────────────────
 def _make_session() -> requests.Session:
     s = requests.Session()
-    adapter = HTTPAdapter(pool_connections=10, pool_maxsize=20, max_retries=1)
+    # Retry only on connect failures — never on reads (avoid doubling tail latency)
+    _retry = Retry(total=0, connect=1, read=0, status=0, raise_on_status=False)
+    adapter = HTTPAdapter(pool_connections=10, pool_maxsize=20, max_retries=_retry)
     s.mount("http://", adapter)
     s.mount("https://", adapter)
     s.headers.update(OFS_HEADERS)
@@ -232,24 +235,24 @@ def score(payload: dict):
         log.warning("Ingest queue full — dropping event.")
 
     # Sync: Feature Group query
-    t0 = time.perf_counter()
+    t_start = time.perf_counter()
     try:
         raw_features = _query_feature_group(customer_id, merchant_id, wallet_dpan, ip_address)
     except Exception as e:
         raise HTTPException(status_code=503, detail=f"OFS query failed: {e}")
-    ofs_ms = (time.perf_counter() - t0) * 1000
+    ofs_ms = (time.perf_counter() - t_start) * 1000
 
     # Sync: compute derived features
     features = _compute_derived(raw_features, amount_usd, is_gbr)
     feature_vector = np.array([[features.get(c, 0.0) for c in feature_cols]], dtype=np.float32)
 
-    # Sync: XGBoost inference
-    t1 = time.perf_counter()
-    dmatrix = xgb.DMatrix(feature_vector, feature_names=feature_cols)
-    proba = float(model.predict(dmatrix)[0])
-    xgb_ms = (time.perf_counter() - t1) * 1000
+    # Sync: XGBoost inference (inplace_predict avoids DMatrix allocation per request)
+    t_xgb = time.perf_counter()
+    proba = float(model.inplace_predict(feature_vector)[0])
+    xgb_ms = (time.perf_counter() - t_xgb) * 1000
 
-    total_ms = ofs_ms + xgb_ms
+    # Wall-clock total: OFS query + derived features + XGBoost
+    total_ms = (time.perf_counter() - t_start) * 1000
 
     decision = "block" if proba > 0.8 else "flag" if proba > 0.5 else "approve"
 

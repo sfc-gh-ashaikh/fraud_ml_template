@@ -18,14 +18,18 @@ spec:
         FIELD_COUNTRY:     __FIELD_COUNTRY__
         FIELD_TIMESTAMP:   __FIELD_TIMESTAMP__
 
+        # Tuning — injected by nb04 from config.yaml → serving block
+        UVICORN_WORKERS: __UVICORN_WORKERS__
+        OFS_TIMEOUT_S:   __OFS_TIMEOUT_S__
+
       volumeMounts:
         - name: model-stage
           mountPath: /mnt/model
 
       resources:
         requests:
-          cpu:    "0.5"
-          memory: "1Gi"
+          cpu:    "1"
+          memory: "2Gi"
         limits:
           cpu:    "2"
           memory: "2Gi"

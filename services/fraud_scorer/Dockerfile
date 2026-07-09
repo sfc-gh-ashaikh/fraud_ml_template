@@ -18,4 +18,6 @@ ENV MODEL_DIR=/mnt/model
 
 EXPOSE 8080
 
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "2"]
+# UVICORN_WORKERS is injected at deploy time from config.yaml → serving.uvicorn_workers
+# OFS_TIMEOUT_S is injected from config.yaml → serving.ofs_timeout_s
+CMD ["sh", "-c", "exec uvicorn app:app --host 0.0.0.0 --port 8080 --workers ${UVICORN_WORKERS:-2} --log-level warning"]

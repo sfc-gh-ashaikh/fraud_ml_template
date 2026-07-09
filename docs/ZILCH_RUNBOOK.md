@@ -267,29 +267,168 @@ nb06 section 6.2 must show the feature count incrementing within 2000ms.
 nb06 section 6.3 must show end-to-end p99 < 20ms on the internal mesh.
 
 ### Check 3: Velocity signal catches card-testing burst
-Send 10 transactions for the same customer ID in rapid succession and verify `fraud_probability` rises above 0.5 by transaction 3–4:
+
+Run `notebooks/nb07_ehi_integration.ipynb` section 7.3. It picks a real customer from your transaction data (velocity features already warm in OFS) and sends 10 rapid £1.00 transactions.
+
+Expected output: `fraud_probability` climbs from near-baseline on txn 1 to > 0.5 by txn 3–4 as the `PURCHASES_NUM_L1H` velocity feature accumulates. A synthetic cold-start customer would show a flat baseline — using real data with OFS state pre-populated makes the escalation visibly convincing.
+
+Alternatively, run manually against any customer ID that already has transaction history in your data:
 
 ```python
 import requests
+from datetime import datetime, timezone
 
 SCORING_URL = "https://<your-service-dns>"
 AUTH = {"Authorization": 'Snowflake Token="<your-pat>"', "Content-Type": "application/json"}
 
+# Use a real CUSTOMER_ID from your data — cold-start IDs undersell the velocity signal
+BURST_CUST = "<real-customer-id-from-your-data>"
+
 for i in range(10):
     r = requests.post(f"{SCORING_URL}/score", headers=AUTH, json={
-        "Cust_Ref": "BURST_TEST_CUST",
+        "Cust_Ref": BURST_CUST,
         "Merchant_Id": f"MERCH_{i}",
         "Token_Ref": "BURST_DPAN",
         "IP_Address": "1.2.3.4",
         "Trans_Amount": 1.00,
         "Merch_Country": "GBR",
-        "Trans_DateTime": "2024-01-01T12:00:00Z",
+        "Trans_DateTime": datetime.now(timezone.utc).isoformat(),
     })
     data = r.json()
     print(f"  txn {i+1:2d}: probability={data['fraud_probability']:.3f}  decision={data['decision']}")
 ```
 
 Expected output: probability climbs from ~0.01 on txn 1 to > 0.5 by txn 3–4 as the L1H velocity feature accumulates.
+
+---
+
+## Step 8: Wire Your EHI Handler
+
+This step adds fraud scoring to Zilch's existing Thredd EHI authorization webhook. It requires three sub-steps: get the scoring endpoint, set environment variables, and add three lines of code to the handler.
+
+**Time: ~15 minutes.**
+
+---
+
+### 8.1 Get the scoring service endpoint
+
+The SPCS service endpoint was printed at the end of nb04. If you need it again, run this in a Snowflake SQL worksheet:
+
+```sql
+USE ROLE FRAUD_MLOPS;
+SHOW SERVICES LIKE 'FRAUD_SCORING_SERVICE' IN SCHEMA FRAUD_DEMO_PROD.ML;
+-- Copy the value in the "dns_name" column
+```
+
+The DNS name looks like `<hash>.snowflakecomputing.com`. Your scoring URL is `https://<dns_name>`.
+
+> **AWS PrivateLink (recommended for production):** Zilch's EHI runs on AWS. To route scoring traffic without touching the public internet, set up an AWS PrivateLink endpoint from Zilch's VPC to Snowflake. Contact your Snowflake account team for the service name — it takes ~10 minutes to configure and reduces ingress latency by ~3ms compared to the public endpoint.
+
+---
+
+### 8.2 Create a Snowflake PAT for the EHI service
+
+The EHI service needs its own non-expiring credential. Run this in a Snowflake SQL worksheet as your user (not ACCOUNTADMIN):
+
+```sql
+-- Creates a PAT restricted to the FRAUD_MLOPS role
+CREATE OR REPLACE SECRET FRAUD_DEMO_PROD.ML.EHI_SCORING_PAT
+    TYPE = SNOWFLAKE_PAT
+    ROLE_RESTRICTION = FRAUD_MLOPS;
+```
+
+Copy the token value from the result. You will not be able to retrieve it again — store it in your secrets manager immediately.
+
+---
+
+### 8.3 Set environment variables in your EHI deployment
+
+Add these two variables to your EHI service's environment (ECS task definition, K8s Secret, or your secrets manager):
+
+| Variable | Value |
+|---|---|
+| `SNOWFLAKE_SCORING_URL` | `https://<dns_name>` from step 8.1 |
+| `SNOWFLAKE_PAT` | Token from step 8.2 |
+
+---
+
+### 8.4 Copy the adapter module
+
+Copy `integrations/thredd_ehi_adapter.py` from this repo into your EHI codebase. Place it alongside your existing handler file so the import path is simple:
+
+```
+your-ehi-repo/
+├── thredd_ehi_handler.py    ← existing file
+└── thredd_ehi_adapter.py    ← copied from integrations/
+```
+
+---
+
+### 8.5 Add the integration code
+
+**Step A — Import and initialise once at application startup** (not inside the handler function — the connection pool is shared across requests):
+
+```python
+# thredd_ehi_handler.py — add near the top, at module level
+import os
+from thredd_ehi_adapter import FraudScorerClient
+
+scorer = FraudScorerClient(
+    scoring_url=os.environ["SNOWFLAKE_SCORING_URL"],
+    pat=os.environ["SNOWFLAKE_PAT"],
+    timeout_s=4.0,   # see Performance Notes for how to set this against your auth SLA
+)
+```
+
+**Step B — Add three lines inside your existing authorization handler:**
+
+The `thredd_event` below is the raw webhook payload dict exactly as Thredd delivers it — no transformation needed. The adapter already understands the Thredd field names (`Cust_Ref`, `Merchant_Id`, `Token_Ref`, `IP_Address`, `Trans_Amount`, `Merch_Country`, `Trans_DateTime`).
+
+```python
+# thredd_ehi_handler.py — existing authorization function, e.g. handle_authorization_request()
+def handle_authorization_request(thredd_event: dict) -> dict:
+
+    # --- ADD FROM HERE ---
+    fraud = scorer.score(thredd_event)
+
+    if fraud["decision"] == "block":
+        return decline_authorization(reason="FRAUD_BLOCK")
+    elif fraud["decision"] == "flag":
+        # Option A: allow but force SCA step-up challenge
+        return approve_with_sca_required()
+        # Option B: allow and queue for manual review
+        # review_queue.put({"event": thredd_event, "score": fraud["fraud_probability"]})
+    # --- TO HERE (decision "approve" falls through) ---
+
+    # ... rest of your existing handler logic ...
+```
+
+> **Fail-open guarantee:** If the scoring service is unreachable, times out, or returns an error, `scorer.score()` logs a warning and returns `{"decision": "approve", "fraud_probability": None, "error": "..."}`. Your authorization flow is never blocked by a Snowflake infrastructure issue.
+
+---
+
+### 8.6 Add a readiness check (optional but recommended)
+
+Call `health_check()` once at startup to surface misconfigured credentials before you go live:
+
+```python
+# thredd_ehi_handler.py — at startup / in your health endpoint
+if not scorer.health_check():
+    logger.warning("Fraud scoring service not reachable — operating in fail-open mode")
+```
+
+---
+
+### 8.7 Verify the integration end-to-end
+
+Run `notebooks/nb07_ehi_integration.ipynb`. It uses your real transaction data to confirm:
+
+1. **Section 7.1** — A single Thredd-format event scores successfully and returns `fraud_probability` + `decision`
+2. **Section 7.2** — 50 real transactions score with p99 < 20ms (internal mesh)
+3. **Section 7.3** — A real customer's `fraud_probability` rises above 0.5 by transaction 3–4 in the card-testing burst, confirming the OFS velocity features are live
+4. **Section 7.4** — The adapter returns `approve` (not an exception) when the scoring URL is unreachable
+
+All four sections must pass before go-live.
 
 ---
 
@@ -304,6 +443,24 @@ The structural advantage is hop count:
 - Snowflake path: EHI → PrivateLink → SPCS → OFS internal mesh (**~2 hops**)
 
 Fewer hops at equivalent per-hop cost is why ~14ms p99 is competitive with, and in aggregate faster than, a multi-service AWS pipeline.
+
+---
+
+## Performance Notes
+
+The scoring service is optimised for minimum p99 latency. Key decisions:
+
+| Optimisation | Why it matters |
+|---|---|
+| `inplace_predict` instead of `DMatrix` per request | Avoids C++ object allocation on every score call (~1–3ms saved) |
+| `Retry(total=0, connect=1, read=0)` on OFS session | `max_retries=1` (integer) retries on read timeout — doubling p99. Explicit Retry prevents this. |
+| `OFS_TIMEOUT_S=3.0` (configurable) | OFS p50 is ~11ms. A 10s timeout holds a thread for 10s on failure. 3s is a generous budget that fails fast. |
+| CPU request `"1"` for 2 uvicorn workers | A 0.5 CPU guarantee means 0.25 vCPU per worker — Kubernetes throttles before the 2-CPU limit is reached under burst. |
+| `--log-level warning` | Per-request access log writes to stdout add cumulative jitter at high concurrency. |
+
+**Production HA:** Set `serving.min_instances: 2` in `config.yaml` before running nb04. This ensures no single-container bottleneck under burst load. It doubles the compute pool cost — acceptable for production, unnecessary for a POC.
+
+**Tuning `timeout_s` in the EHI adapter:** Set this to `(your_auth_sla_ms - expected_path_ms) / 1000`. With a 200ms Thredd auth SLA and ~20ms expected total score path, a 180ms / 0.18s budget leaves ample headroom. The default 4s is conservative for initial integration.
 
 ---
 

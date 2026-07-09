@@ -79,6 +79,13 @@ payload_mapping:
   merchant_country: "Merch_Country"
   event_ts:         "Trans_DateTime"
 
+# ── Serving ───────────────────────────────────────────────────────────────────
+serving:
+  min_instances: 1   # set to 2 for production HA (doubles compute pool cost)
+  max_instances: 2
+  uvicorn_workers: 2  # one per vCPU; 2 matches the 2-CPU container limit
+  ofs_timeout_s: 3.0  # OFS p99 is ~20ms — 3s is a generous budget before fail-fast
+
 # ── Model settings ────────────────────────────────────────────────────────────
 model:
   name:    "FRAUD_DETECTION_MODEL"

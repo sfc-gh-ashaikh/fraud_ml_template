@@ -48,6 +48,12 @@ TXN_TABLE = f"{DB_DEV}.TRANSACTIONS.FRAUD_TRANSACTIONS"
 # ── Payload field mapping ─────────────────────────────────────────────────────
 PAYLOAD = CFG["payload_mapping"]
 
+# ── Serving ───────────────────────────────────────────────────────────────────
+SERVING_MIN_INSTANCES = CFG["serving"]["min_instances"]
+SERVING_MAX_INSTANCES = CFG["serving"]["max_instances"]
+SERVING_WORKERS       = CFG["serving"]["uvicorn_workers"]
+SERVING_OFS_TIMEOUT_S = CFG["serving"]["ofs_timeout_s"]
+
 # ── Model ─────────────────────────────────────────────────────────────────────
 MODEL_NAME    = CFG["model"]["name"]
 MODEL_VERSION = CFG["model"]["version"]
