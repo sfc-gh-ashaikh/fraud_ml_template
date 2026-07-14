@@ -1,0 +1,27 @@
+spec:
+  containers:
+    - name: route-tester
+      image: __ROUTE_TESTER_IMAGE_URL__
+      env:
+        # Required — filled in by nb08 or manually
+        PATH_A_URL:      __PATH_A_URL__
+        PATH_B_URL:      __PATH_B_URL__
+        SNOWFLAKE_PAT:   __SNOWFLAKE_PAT__
+        ROUTE_TIMEOUT_S: __ROUTE_TIMEOUT_S__
+
+      resources:
+        requests:
+          cpu:    "0.5"
+          memory: "512Mi"
+        limits:
+          cpu:    "1"
+          memory: "1Gi"
+
+      readinessProbe:
+        port: 8081
+        path: /health
+
+  endpoints:
+    - name: route-tester
+      port: 8081
+      public: true

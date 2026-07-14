@@ -48,6 +48,11 @@ TXN_TABLE = f"{DB_DEV}.TRANSACTIONS.FRAUD_TRANSACTIONS"
 # ── Payload field mapping ─────────────────────────────────────────────────────
 PAYLOAD = CFG["payload_mapping"]
 
+# ── Routing comparison ────────────────────────────────────────────────────────
+ROUTE_PATH_A_URL = CFG["routing"].get("path_a_url", "")
+ROUTE_PATH_B_URL = CFG["routing"].get("path_b_url", "")
+ROUTE_TIMEOUT_S  = float(CFG["routing"].get("timeout_s", 5.0))
+
 # ── Serving ───────────────────────────────────────────────────────────────────
 SERVING_MIN_INSTANCES = CFG["serving"]["min_instances"]
 SERVING_MAX_INSTANCES = CFG["serving"]["max_instances"]

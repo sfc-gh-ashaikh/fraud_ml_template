@@ -41,6 +41,7 @@ These match config.yaml → payload_mapping and require no transformation.
 """
 import logging
 import os
+import time
 from datetime import datetime, timezone
 
 import requests
@@ -127,6 +128,28 @@ class FraudScorerClient:
                 "timing": None,
                 "error": str(exc),
             }
+
+    def score_timed(self, thredd_event: dict) -> dict:
+        """
+        Like score(), but also measures client-side wall-clock latency.
+
+        Returns the same dict as score() plus:
+            client_round_trip_ms : float  — wall-clock from HTTP call start to
+                                            response received (includes PrivateLink
+                                            + SPCS internal + response transit)
+            timing.network_overhead_ms : float  — client_round_trip_ms minus
+                                                   SPCS total_score_ms; this is the
+                                                   pure HTTP transport cost per path
+        """
+        t0 = time.perf_counter()
+        result = self.score(thredd_event)
+        client_ms = round((time.perf_counter() - t0) * 1000, 2)
+        result = {**result, "client_round_trip_ms": client_ms}
+        if result.get("timing"):
+            result["timing"]["network_overhead_ms"] = round(
+                client_ms - result["timing"]["total_score_ms"], 2
+            )
+        return result
 
     def health_check(self) -> bool:
         """

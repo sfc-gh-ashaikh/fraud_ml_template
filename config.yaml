@@ -79,6 +79,23 @@ payload_mapping:
   merchant_country: "Merch_Country"
   event_ts:         "Trans_DateTime"
 
+# ── Routing comparison ────────────────────────────────────────────────────────
+# Used by notebooks/nb08_route_comparison.ipynb and services/route_tester/.
+# nb04 automatically fills in path_a_url after the SPCS service is deployed.
+routing:
+  # Path A: direct from EHI to SPCS via PrivateLink.
+  # Filled in automatically by nb04 — do not edit manually.
+  path_a_url: ""
+
+  # Path B: Zilch's existing fraud microservice URL in the AWS VPC.
+  # Must accept a Thredd-format POST body (fields defined in payload_mapping above)
+  # and return a JSON response containing at least a "decision" field.
+  # Example: "https://fraud-service.internal.zilch.com/authorize"
+  path_b_url: ""
+
+  # Request timeout for each path (seconds).
+  timeout_s: 5.0
+
 # ── Serving ───────────────────────────────────────────────────────────────────
 serving:
   min_instances: 1   # set to 2 for production HA (doubles compute pool cost)

@@ -4,19 +4,23 @@
 
 This runbook walks through deploying the Snowflake real-time fraud detection stack against Zilch's existing transaction data. Expected total setup time: ~30 minutes (excluding Docker build).
 
-**Architecture being deployed:**
+**Two integration paths — both supported and benchmarkable:**
 
 ```
-Zilch EHI (Thredd webhook handler)
-    │
-    └── POST /score → AWS PrivateLink → SPCS Scoring Service
-                                              │
-                                              ├── OFS Feature Group query (1 call, 5 views, ~11ms)
-                                              ├── Derived features inline (~0.1ms)
-                                              └── XGBoost predict (~1ms)
-                                                        │
-                                                        └── {fraud_probability, decision}
+Path A — Direct (lowest latency):
+  Thredd EHI ──► AWS PrivateLink ──► SPCS Scoring Service
+                                           │
+                                           ├── OFS Feature Group (~11ms)
+                                           └── XGBoost predict (~1ms)
+                                                     └── {fraud_probability, decision}
+
+Path B — Via existing microservice:
+  Thredd EHI ──► Zilch AWS Microservice ──► AWS PrivateLink ──► SPCS Scoring Service
+                 (existing fraud logic)                               └── {decision}
 ```
+
+Run `notebooks/nb08_route_comparison.ipynb` to benchmark both paths against your live
+infrastructure. All tests use real transaction data — no simulation.
 
 ---
 
@@ -135,7 +139,7 @@ FROM ZILCH_PROD.TRANSACTIONS.CARD_TRANSACTIONS;
 
 Then validates: row count, fraud label rate, nulls in key columns, date range.
 
-**Do not run nb01** — that generates synthetic data from scratch and is only for demo environments without real transaction data.
+**Do not run nb01** — that generates synthetic data and is only for environments without real transaction data. With `use_synthetic_data: false` set in `config.yaml`, nb01 is not used in this deployment.
 
 ---
 
@@ -230,79 +234,77 @@ Creates:
 
 ---
 
-## Step 7: Run the Demo
+## Step 7: Validate Feature Freshness and Scoring Latency
 
 Open `notebooks/nb06_latency_proof.ipynb`.
 
-This notebook uses the Snowflake session token automatically — no PAT needed.
+All requests go to live SPCS and OFS endpoints — no simulation.
 
-### Section 6.2: Feature Freshness
+### Section 6.1: Feature Freshness
 
-Ingests one transaction and measures how long until the velocity feature updates.
+Ingests a transaction for a real customer from `TXN_TABLE` and measures how long until
+`PURCHASES_NUM_L1H` increments in the Online Feature Store.
 
-**Expected result: < 2 seconds (typically ~280ms).**
+**Expected result: < 2000ms (typically ~280ms).**
 
-This demonstrates the core advantage over batch-based pipelines: CONTINUOUS aggregation makes features live immediately, covering the card-testing burst detection window.
+This uses a real customer ID, not a synthetic key. The test measures actual OFS behaviour
+for your production customer population.
 
-### Section 6.3: Scoring Latency
+### Section 6.2: Scoring Latency (n=100)
 
-Samples 100 real transactions from your data, sends them to the SPCS service.
+Scores 100 real transactions and reports three timing layers:
 
-**Expected result: ~14ms p99 on internal mesh.**
+| Metric | What it measures |
+|---|---|
+| `spcs_internal_ms` | OFS Feature Group query + XGBoost inside SPCS |
+| `network_overhead_ms` | HTTP transport cost (PrivateLink round-trip) |
+| `client_round_trip_ms` | Wall-clock from POST to response (full observable latency) |
 
-In production with PrivateLink ingress: ~17–22ms p99 total.
-
-Timing is extracted from the response body (SPCS container-side) — it reflects the internal mesh path, not the Notebooks→SPCS hop.
+**Expected result: ~12–18ms SPCS internal, ~20–28ms client round-trip from Zilch VPC.**
 
 ---
 
 ## Validation Checklist
 
-After completing all steps, run these three checks:
+After completing all steps, run these four checks. All use real data — no simulation.
 
 ### Check 1: Feature freshness < 2s
-nb06 section 6.2 must show the feature count incrementing within 2000ms.
+`nb06` section 6.1 must show `PURCHASES_NUM_L1H` incrementing for a real customer within 2000ms.
 
-### Check 2: Scoring latency p99 < 20ms (internal)
-nb06 section 6.3 must show end-to-end p99 < 20ms on the internal mesh.
+### Check 2: Scoring latency p99 < 30ms (client round-trip)
+`nb06` section 6.2 must show client round-trip p99 < 30ms. This measures the full observable
+latency from the calling side (SPCS-internal + HTTP transport). From Zilch's AWS VPC via
+PrivateLink, network overhead will be ~3–8ms giving a p99 of ~20–28ms.
 
 ### Check 3: Velocity signal catches card-testing burst
+`nb07` section 7.3 picks a real customer from your transaction data (OFS velocity features
+already warm) and sends 10 rapid £1.00 transactions.
 
-Run `notebooks/nb07_ehi_integration.ipynb` section 7.3. It picks a real customer from your transaction data (velocity features already warm in OFS) and sends 10 rapid £1.00 transactions.
+Expected: `fraud_probability` climbs from near-baseline on txn 1 to > 0.5 by txn 3–4.
 
-Expected output: `fraud_probability` climbs from near-baseline on txn 1 to > 0.5 by txn 3–4 as the `PURCHASES_NUM_L1H` velocity feature accumulates. A synthetic cold-start customer would show a flat baseline — using real data with OFS state pre-populated makes the escalation visibly convincing.
+### Check 4: Route comparison shows Path A vs Path B overhead
+`nb08` must complete with both paths returning successful responses. The `overhead_b_vs_a_ms`
+value tells you whether keeping your existing microservice in the call path fits your auth SLA.
 
-Alternatively, run manually against any customer ID that already has transaction history in your data:
-
-```python
-import requests
-from datetime import datetime, timezone
-
-SCORING_URL = "https://<your-service-dns>"
-AUTH = {"Authorization": 'Snowflake Token="<your-pat>"', "Content-Type": "application/json"}
-
-# Use a real CUSTOMER_ID from your data — cold-start IDs undersell the velocity signal
-BURST_CUST = "<real-customer-id-from-your-data>"
-
-for i in range(10):
-    r = requests.post(f"{SCORING_URL}/score", headers=AUTH, json={
-        "Cust_Ref": BURST_CUST,
-        "Merchant_Id": f"MERCH_{i}",
-        "Token_Ref": "BURST_DPAN",
-        "IP_Address": "1.2.3.4",
-        "Trans_Amount": 1.00,
-        "Merch_Country": "GBR",
-        "Trans_DateTime": datetime.now(timezone.utc).isoformat(),
-    })
-    data = r.json()
-    print(f"  txn {i+1:2d}: probability={data['fraud_probability']:.3f}  decision={data['decision']}")
-```
-
-Expected output: probability climbs from ~0.01 on txn 1 to > 0.5 by txn 3–4 as the L1H velocity feature accumulates.
+Rule of thumb: if Path B overhead p99 > 30ms, use Path A (Direct) to stay inside a 50ms
+fraud-check budget.
 
 ---
 
-## Step 8: Wire Your EHI Handler
+## Step 8: Validate EHI Integration
+
+Open `notebooks/nb07_ehi_integration.ipynb`.
+
+Four sections confirm the EHI path is working correctly before go-live:
+
+- **7.1** Single real Thredd-format event scored end-to-end with client timing
+- **7.2** 50 real transactions with decision distribution and p99 latency
+- **7.3** Card-testing burst on a real customer with warm OFS velocity state
+- **7.4** Pre-flight connectivity check — verifies SPCS and Path B endpoints are reachable
+
+---
+
+## Step 9: Wire Your EHI Handler
 
 This step adds fraud scoring to Zilch's existing Thredd EHI authorization webhook. It requires three sub-steps: get the scoring endpoint, set environment variables, and add three lines of code to the handler.
 
@@ -423,12 +425,61 @@ if not scorer.health_check():
 
 Run `notebooks/nb07_ehi_integration.ipynb`. It uses your real transaction data to confirm:
 
-1. **Section 7.1** — A single Thredd-format event scores successfully and returns `fraud_probability` + `decision`
-2. **Section 7.2** — 50 real transactions score with p99 < 20ms (internal mesh)
-3. **Section 7.3** — A real customer's `fraud_probability` rises above 0.5 by transaction 3–4 in the card-testing burst, confirming the OFS velocity features are live
-4. **Section 7.4** — The adapter returns `approve` (not an exception) when the scoring URL is unreachable
+1. **Section 7.1** — A single Thredd-format event scores and returns `fraud_probability`, `decision`, and `client_round_trip_ms`
+2. **Section 7.2** — 50 real transactions score with p99 client round-trip reported
+3. **Section 7.3** — A real customer's `fraud_probability` rises above 0.5 by transaction 3–4 in the card-testing burst, confirming OFS velocity features are live
+4. **Section 7.4** — Pre-flight check confirms SPCS and Path B endpoints are reachable
 
 All four sections must pass before go-live.
+
+---
+
+## Step 10: Route Comparison — Path A vs Path B
+
+Open `notebooks/nb08_route_comparison.ipynb`.
+
+### 10.1 Configure Path B endpoint
+
+Edit `config.yaml`:
+```yaml
+routing:
+  path_b_url: "https://your-fraud-service.internal.zilch.com/authorize"
+```
+
+Path A URL is filled in automatically by nb04.
+
+### 10.2 Option 1 — Run from Snowflake Notebooks
+
+Sections 8.1 and 8.2 make real HTTP calls from Snowflake Notebooks. Results include the
+Snowflake datacenter → endpoint network path, so network overhead will be higher than
+in-VPC. Use these numbers to confirm both endpoints are working and get relative comparison.
+
+### 10.3 Option 2 — Deploy route_tester in Zilch's AWS VPC (most accurate)
+
+Build and deploy `services/route_tester/` as an ECS task or EKS pod in the same VPC as
+your EHI handler:
+
+```bash
+cd services/route_tester
+
+# Copy thredd_ehi_adapter.py alongside app.py
+cp ../../integrations/thredd_ehi_adapter.py .
+
+# Build and push to your container registry
+docker build --platform linux/amd64 -t <your-registry>/route-tester:latest .
+docker push <your-registry>/route-tester:latest
+```
+
+Set environment variables in the container:
+```
+PATH_A_URL      = <SPCS scoring URL from nb04>
+PATH_B_URL      = <Zilch microservice URL>
+SNOWFLAKE_PAT   = <PAT with FRAUD_MLOPS role>
+ROUTE_TIMEOUT_S = 5.0
+```
+
+Then in `nb08` section 8.3, set `ROUTE_TESTER_URL` to the deployed container's endpoint.
+The `/benchmark?n=100` call returns p50/p95/p99 for both paths measured from inside the VPC.
 
 ---
 
